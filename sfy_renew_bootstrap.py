@@ -148,25 +148,61 @@ class Renew:
             log("[告警] %s 实例消失（可能被回收），请检查余额与续期" % name)
             return
         end_str = info.get("EndTime") or info.get("endtime") or info.get("end_time")
+        start_str = info.get("StartTime") or info.get("starttime")
         hours = self.hours_left(end_str)
         recs = self.delay_records(p)
         latest = recs[0] if recs else None
         state = str((latest or {}).get("State") or "")
         check_time = str((latest or {}).get("CheckTime") or "")
+        set_time = str((latest or {}).get("SetTime") or "")
         enable = self.delay_enable(p["ptype"])
 
-        log("%s 到期 %s 剩 %.1fh | 最新申请 %s | enable=%s"
-            % (name, end_str, hours,
-               ((str(latest.get("SetTime")) + "/" + state) if latest else "无"), enable))
+        # 【11-29 重大修复】审核记录必须属于"当前实例"才算数。
+        # 实例重建（如 534996 于 11-28 替代被回收实例新建）后，旧实例的
+        # "审核通过"仍留在账号延期历史里。若只看最新记录是否含"通过"，
+        # 会把旧记录误判成"当前实例已续期"，从而一直不提交、直到被回收。
+        # 判据：记录的提交时间 SetTime 早于实例开通时间 StartTime → 属旧实例。
+        # 取不到 StartTime（部分虚机接口不返回）时按当前实例处理，保持原行为。
+        def _dt(t):
+            try:
+                return datetime.datetime.strptime(str(t), "%Y-%m-%d %H:%M:%S")
+            except Exception:
+                return None
 
-        # 判定顺序很关键："审核通过"同时含"审核"和"通过"，必须先判"通过"，
-        # 否则会被误判成"待审核"（11-29 实测 bug）。
+        st = _dt(start_str)
+        sbt = _dt(set_time)
+        old_record = bool(st and sbt and sbt < st)
+        effective_pass = (not old_record) and "通过" in state
+
+        log("%s 到期 %s 剩 %.1fh | 最新申请 %s | enable=%s | 旧实例记录=%s"
+            % (name, end_str, hours,
+               ((set_time + "/" + state) if latest else "无"), enable, old_record))
+
         if "通过" in state:
-            log("%s 申请已通过（%s），无需操作" % (name, check_time or state))
+            if effective_pass:
+                log("%s 当前实例审核已通过（%s），无需操作" % (name, check_time or state))
+            elif enable == 1:
+                # 旧实例通过记录已失效，窗口已开 → 为当前实例重新提交
+                variant = p.get("_variant", "a1")
+                url, d = self.submit(p, variant)
+                ok = str(d.get("response")) == "200" or "成功" in str(d.get("msg", ""))
+                log("%s 旧实例通过记录已失效，为当前实例补交%s：%s | %s"
+                    % (name, "成功" if ok else "失败", url,
+                       "" if ok else json.dumps(d, ensure_ascii=False)[:150]))
+                if not ok:
+                    log("[告警] %s 补交提交失败，请人工处理" % name)
+            elif hours < 48:
+                log("[告警] %s 剩仅 %.1fh，且从未为当前实例成功续期（历史审核通过属旧实例），"
+                    "续期窗口未开，到期将被回收！请盯守并在窗口开后提交" % (name, hours))
+            else:
+                log("%s 历史审核通过属旧实例，当前实例尚未续期，等待窗口开放" % name)
         elif "待审" in state or ("审核" in state and "拒绝" not in state):
-            log("%s 申请待审核" % name)
+            if old_record:
+                log("%s 待审记录属旧实例，当前实例需重新提交" % name)
+            else:
+                log("%s 当前实例申请待审核" % name)
             if hours < URGENT_HOURS:
-                log("[告警] %s 仅剩 %.1fh 仍待审核，请登录控制台催审！" % (name, hours))
+                log("[告警] %s 仅剩 %.1fh 仍待审核/未续，请登录控制台催审！" % (name, hours))
         elif any(k in state for k in ("拒绝", "失败", "删除", "不存在")):
             # 删帖/拒绝 → 换变体重审
             idx = (VARIANTS.index(p.get("_variant", "a1")) + 1) % len(VARIANTS)
@@ -188,7 +224,11 @@ class Renew:
             if not ok:
                 log("[告警] %s 提交失败，请人工处理" % name)
         else:
-            log("%s 等待续期窗口开放" % name)
+            if hours < 48:
+                log("[告警] %s 剩仅 %.1fh 且当前实例未续期，续期窗口未开，到期将被回收！"
+                    % (name, hours))
+            else:
+                log("%s 等待续期窗口开放" % name)
 
 
 def main():
